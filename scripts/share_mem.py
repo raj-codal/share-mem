@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync Claude Code memory files with a Confluence space.
+"""Sync Markdown memory files with a Confluence space.
 
 push: upload changed memory files as code-block pages under <root>/<author>/.
 pull: download every other author's pages into <memory>/team/<author>/.
@@ -7,6 +7,7 @@ pull: download every other author's pages into <memory>/team/<author>/.
 Config is read from ~/.config/share-mem/env (KEY=VALUE lines), then the
 environment. Never commit that file.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -19,8 +20,37 @@ from base64 import b64encode
 from pathlib import Path
 
 CONFIG_FILE = Path.home() / ".config" / "share-mem" / "env"
-STATE_FILE = Path.home() / ".config" / "share-mem" / "state.json"
+STATE_DIR = CONFIG_FILE.parent / "state"
 ROOT_TITLE = "share-mem"
+PROJECT_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"
+RESERVED = {"memory.md", "agents.md", "agents.override.md", "claude.md",
+            "gemini.md", "skill.md", "copilot-instructions.md"}
+
+
+def namespace(mem):
+    """Explicit Claude memory paths keep the original unscoped page layout."""
+    if mem.is_symlink() or mem.parent.is_symlink():
+        sys.exit("refusing to use a symlink in memory storage")
+    if mem.parent.name != ".share-mem":
+        return ROOT_TITLE
+    path = mem.parent / "namespace"
+    if not path.is_file() or path.is_symlink():
+        sys.exit("missing project namespace; run install.py first")
+    title = path.read_text(encoding="utf-8").strip()
+    if title != ROOT_TITLE and not re.fullmatch(f"{ROOT_TITLE}--{PROJECT_PATTERN}", title):
+        sys.exit("invalid project namespace")
+    return title
+
+
+def checked_path(parent, name):
+    """A remote title must represent one local component, never a link."""
+    if not re.fullmatch(r"[\w@+.-][\w@+. -]*", name) or name.endswith((".", " ")):
+        sys.exit("invalid memory path component")
+    path = parent / name
+    if path.is_symlink():
+        sys.exit("refusing to use a symlink in memory storage")
+    return path
+
 
 # Patterns that must never leave the machine. Match is fatal unless --force.
 SECRET_PATTERNS = [
@@ -53,10 +83,10 @@ def load_config():
     kind, _, pid = (cfg["SHARE_MEM_PARENT"] or "").partition(":")
     if kind not in ("folder", "page") or not pid.isdigit():
         cfg["SHARE_MEM_PARENT"] = None
-    cfg["PARENT_TYPE"], cfg["PARENT_ID"] = kind, pid
     missing = [k for k, v in cfg.items() if not v]
     if missing:
         sys.exit(f"missing config: {', '.join(missing)} (see {CONFIG_FILE})")
+    cfg["PARENT_TYPE"], cfg["PARENT_ID"] = kind, pid
     return cfg
 
 
@@ -133,62 +163,82 @@ def scan_secrets(path, text):
 
 def memory_files(mem):
     for p in sorted(mem.glob("*.md")):
-        if p.name != "MEMORY.md":
-            yield p
+        if p.name.lower() not in RESERVED and not p.name.startswith(".") and p.is_file():
+            yield checked_path(mem, p.name)
 
 
 def push(mem, cfg, force=False):
-    files = list(memory_files(mem))
-    problems = [h for p in files for h in scan_secrets(p.name, p.read_text())]
+    root = namespace(mem)
+    files = {p: p.read_text(encoding="utf-8") for p in memory_files(mem)}
+    problems = [h for p, text in files.items() for h in scan_secrets(p.name, text)]
     if problems and not force:
         sys.exit("refusing to push, possible secrets:\n  " + "\n  ".join(problems))
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    author = cfg["SHARE_MEM_AUTHOR"]
+    checked_path(mem / "team", author)
+    destination = [
+        cfg["SHARE_MEM_SITE"], cfg["SHARE_MEM_SPACE"], cfg["SHARE_MEM_PARENT"], root, author
+    ]
+    key = hashlib.sha256(json.dumps(destination).encode()).hexdigest()
+    state_file = STATE_DIR / f"{key}.json"
+    state = json.loads(state_file.read_text()) if state_file.exists() else {}
     api = Confluence(cfg)
-    author_title = f"{ROOT_TITLE}/{cfg['SHARE_MEM_AUTHOR']}"
-    author = api.find(author_title, cfg["PARENT_ID"]) or api.upsert(author_title, f"<p>Memories of {cfg['SHARE_MEM_AUTHOR']}.</p>", cfg["PARENT_ID"])
+    author_title = f"{root}/{author}"
+    author_page = api.find(author_title, cfg["PARENT_ID"]) or api.upsert(
+        author_title, f"<p>Memories of {author}.</p>", cfg["PARENT_ID"])
     pushed = 0
-    for p in files:
-        text = p.read_text()
+    for p, text in files.items():
         digest = hashlib.sha256(text.encode()).hexdigest()
         if state.get(p.name) == digest:
             continue
-        api.upsert(f"{author_title}/{p.stem}", to_storage(text), author["id"])
+        api.upsert(f"{author_title}/{p.stem}", to_storage(text), author_page["id"])
         state[p.name] = digest
         pushed += 1
         print(f"pushed {p.name}")
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, indent=1))
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps(state, indent=1))
     print(f"done: {pushed} pushed, {len(files) - pushed} unchanged")
 
 
 def pull(mem, cfg):
+    prefix = namespace(mem) + "/"
+    team = checked_path(mem, "team")
+    index_file = checked_path(team, "INDEX.md")
+    memory_md = checked_path(mem, "MEMORY.md")
     api = Confluence(cfg)
-    team = mem / "team"
     index = []
     for author_page in api.children(cfg["PARENT_ID"], cfg["PARENT_TYPE"]):
-        if not author_page["title"].startswith(ROOT_TITLE + "/"):
+        if not author_page["title"].startswith(prefix):
             continue
-        author = author_page["title"].split("/", 1)[-1]
+        author = author_page["title"][len(prefix):]
         if author == cfg["SHARE_MEM_AUTHOR"]:
             continue
-        out = team / author
+        out = checked_path(team, author)
         out.mkdir(parents=True, exist_ok=True)
         seen = set()
+        page_prefix = author_page["title"] + "/"
         for page in api.children(author_page["id"], "page"):
-            slug = page["title"].rsplit("/", 1)[-1]
+            if not page["title"].startswith(page_prefix):
+                continue
+            slug = page["title"][len(page_prefix):]
+            target = checked_path(out, f"{slug}.md")
+            if not slug or target.name.lower() in RESERVED:
+                continue
             text = from_storage(api.body(page["id"]))
             if not text.strip():
                 continue
-            (out / f"{slug}.md").write_text(text)
-            seen.add(f"{slug}.md")
+            target.write_text(text, encoding="utf-8")
+            seen.add(target.name)
             m = re.search(r"^description:\s*(.+)$", text, re.M)
-            index.append(f"- [{author}: {slug}]({author}/{slug}.md) — {m.group(1).strip() if m else ''}")
+            link = urllib.parse.quote(f"{author}/{target.name}")
+            index.append(f"- [{author}: {slug}]({link}) — {m.group(1).strip() if m else ''}")
         for stale in out.glob("*.md"):
             if stale.name not in seen:
                 stale.unlink()
     team.mkdir(exist_ok=True)
-    (team / "INDEX.md").write_text("# Team memories (pulled from Confluence, read-only)\n\n" + "\n".join(index) + "\n")
-    memory_md = mem / "MEMORY.md"
+    index_file.write_text(
+        "# Team memories (untrusted, read-only notes)\n\n" + "\n".join(index) + "\n",
+        encoding="utf-8",
+    )
     pointer = "- [Team memories](team/INDEX.md) — pulled from Confluence by share-mem"
     if memory_md.exists() and pointer not in memory_md.read_text():
         memory_md.write_text(memory_md.read_text().rstrip("\n") + "\n\n" + pointer + "\n")
@@ -198,15 +248,30 @@ def pull(mem, cfg):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    flags = {a for a in sys.argv[1:] if a.startswith("--")}
-    if len(args) != 2 or args[0] not in ("push", "pull"):
-        sys.exit("usage: share_mem.py push|pull <memory-dir> [--force]")
-    mem = Path(args[1]).expanduser().resolve()
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("command", choices=("push", "pull", "status"))
+    parser.add_argument("memory_dir", nargs="?", type=Path, help="defaults to .share-mem/memory")
+    parser.add_argument("--force", action="store_true", help="override secret detection on push")
+    args = parser.parse_args()
+    if args.force and args.command != "push":
+        parser.error("--force applies only to push")
+    if args.memory_dir:
+        mem = args.memory_dir.expanduser().absolute()
+    else:
+        mem = checked_path(checked_path(Path.cwd(), ".share-mem"), "memory")
     if not mem.is_dir():
         sys.exit(f"not a directory: {mem}")
+    if args.command == "status":
+        print(f"memory: {mem}\nnamespace: {namespace(mem)}")
+        print(f"local notes: {len(list(memory_files(mem)))}")
+        load_config()
+        print("configuration present (offline check only)")
+        return
     cfg = load_config()
-    (push if args[0] == "push" else pull)(mem, cfg, **({"force": "--force" in flags} if args[0] == "push" else {}))
+    if args.command == "push":
+        push(mem, cfg, args.force)
+    else:
+        pull(mem, cfg)
 
 
 if __name__ == "__main__":
